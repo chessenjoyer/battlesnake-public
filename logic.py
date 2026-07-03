@@ -31,6 +31,7 @@ HEAD_TO_HEAD_PENALTY = 10_000
 HUNGRY_THRESHOLD = 45
 STARVING_THRESHOLD = 25
 SPACE_BUFFER = 3
+MIN_SURVIVAL_SPACE_RATIO = 0.75
 
 
 def get_info() -> Dict[str, str]:
@@ -41,7 +42,7 @@ def get_info() -> Dict[str, str]:
         "color": "#6434eb",
         "head": "smart-caterpillar",
         "tail": "weight",
-        "version": "0.4.0",
+        "version": "0.5.0",
     }
 
 
@@ -92,11 +93,14 @@ def choose_move_heuristic(game_state: Dict) -> str:
         full_space = _flood_fill(nxt, occupied, width, height, limit=width * height)
         safe_space = min(full_space, my_length + SPACE_BUFFER)
         escape_routes = _escape_routes(nxt, occupied, width, height)
-        tail_reachable = my_tail in _bfs_dist([nxt], occupied, width, height)
+        tail_dist = _bfs_dist([nxt], occupied, width, height).get(my_tail, _BIG)
+        tail_reachable = tail_dist < _BIG
         voronoi, contested = _voronoi_score(nxt, enemy_dist, occupied, width, height)
         next_safe = _next_turn_safety(nxt, occupied, danger, width, height)
         enemy_pressure = _enemy_pressure(nxt, enemies, occupied, foods, my_length, width, height)
         choke_penalty = _choke_penalty(full_space, escape_routes, next_safe, tail_reachable, my_length)
+        cut_risk = _cutoff_risk(nxt, enemies, occupied, width, height)
+        growth_risk = _growth_trap_penalty(nxt, foods, board["snakes"], you["id"], width, height)
         score = float(
             safe_space * 18
             + full_space * 1.5
@@ -106,6 +110,8 @@ def choose_move_heuristic(game_state: Dict) -> str:
             - contested * 0.6
             - enemy_pressure
             - choke_penalty
+            - cut_risk
+            - growth_risk
         )
 
         if nxt in danger:
@@ -113,11 +119,15 @@ def choose_move_heuristic(game_state: Dict) -> str:
 
         if full_space < my_length + SPACE_BUFFER:
             score -= 850
+        if full_space < max(3, int(my_length * MIN_SURVIVAL_SPACE_RATIO)):
+            score -= 1_800
         if escape_routes == 0:
             score -= 400
 
         if tail_reachable:
             score += 130
+            if health >= HUNGRY_THRESHOLD:
+                score += max(0, my_length + SPACE_BUFFER - tail_dist) * 9
         else:
             score -= 90
 
@@ -362,6 +372,62 @@ def _duel_pressure_bonus(
     elif enemy_exits == 2:
         bonus += 35
     return float(bonus)
+
+
+def _cutoff_risk(
+    start: Point,
+    enemies: List[Dict],
+    occupied: Set[Point],
+    width: int,
+    height: int,
+) -> float:
+    """Penalty when enemies can occupy our scarce exits next turn."""
+    exits = [
+        (start[0] + dx, start[1] + dy)
+        for dx, dy in DIRECTIONS.values()
+        if _in_bounds((start[0] + dx, start[1] + dy), width, height)
+        and (start[0] + dx, start[1] + dy) not in occupied
+    ]
+    if len(exits) > 2:
+        return 0.0
+
+    enemy_next: Set[Point] = set()
+    for enemy in enemies:
+        ehead = (enemy["head"]["x"], enemy["head"]["y"])
+        for dx, dy in DIRECTIONS.values():
+            nxt = (ehead[0] + dx, ehead[1] + dy)
+            if _in_bounds(nxt, width, height) and nxt not in occupied:
+                enemy_next.add(nxt)
+
+    threatened = sum(1 for cell in exits if cell in enemy_next)
+    if threatened == 0:
+        return 0.0
+    if threatened >= len(exits):
+        return 520.0
+    return 180.0
+
+
+def _growth_trap_penalty(
+    start: Point,
+    foods: List[Point],
+    snakes: List[Dict],
+    my_id: str,
+    width: int,
+    height: int,
+) -> float:
+    """Eating keeps our tail in place; penalize food that creates a pocket."""
+    if start not in foods:
+        return 0.0
+
+    occupied_if_growing = _occupied_cells(snakes)
+    occupied_if_growing.discard(start)
+    space_after_growth = _flood_fill(start, occupied_if_growing, width, height, limit=width * height)
+    my_length = next((snake["length"] for snake in snakes if snake["id"] == my_id), 1)
+    if space_after_growth < my_length + SPACE_BUFFER:
+        return 650.0
+    if space_after_growth < my_length * 2:
+        return 220.0
+    return 0.0
 
 
 def _food_race_score(
