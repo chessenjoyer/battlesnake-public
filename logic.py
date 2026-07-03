@@ -41,7 +41,7 @@ def get_info() -> Dict[str, str]:
         "color": "#6434eb",
         "head": "smart-caterpillar",
         "tail": "weight",
-        "version": "0.8.0",
+        "version": "0.9.0",
     }
 
 
@@ -71,6 +71,7 @@ def choose_move_heuristic(game_state: Dict) -> str:
     solid_occupied = _occupied_cells(board["snakes"])
     danger = _head_to_head_cells(board["snakes"], you["id"], my_length)
     enemies = [s for s in board["snakes"] if s["id"] != you["id"]]
+    max_enemy_length = max((s["length"] for s in enemies), default=0)
     enemy_heads = [(s["head"]["x"], s["head"]["y"]) for s in enemies]
     enemy_dist = _bfs_dist(enemy_heads, solid_occupied, width, height) if enemy_heads else {}
     kill_cells = _winning_head_to_head_cells(enemies, my_length)
@@ -144,6 +145,7 @@ def choose_move_heuristic(game_state: Dict) -> str:
                 score += food_delta * 6
             if nxt in foods and full_space >= my_length:
                 score += 120 if health < HUNGRY_THRESHOLD else 30
+                score += _growth_advantage_bonus(my_length, max_enemy_length, health)
                 score -= _growth_trap_penalty(nxt, foods, board["snakes"], you["id"], width, height)
             if nearest_next <= 2 and food_dist:
                 score += _food_race_score(nxt, foods, enemy_dist, health, my_length, enemies)
@@ -383,6 +385,20 @@ def _growth_trap_penalty(
         return 260.0
     if space < my_length * 2:
         return 80.0
+    return 0.0
+
+
+def _growth_advantage_bonus(my_length: int, max_enemy_length: int, health: int) -> float:
+    """Value food that changes future head-to-head math."""
+    if max_enemy_length <= 0:
+        return 0.0
+    next_length = my_length + 1
+    if my_length <= max_enemy_length < next_length:
+        return 85.0
+    if my_length == max_enemy_length and health >= HUNGRY_THRESHOLD:
+        return 45.0
+    if my_length > max_enemy_length and next_length > max_enemy_length + 1:
+        return 18.0
     return 0.0
 
 
