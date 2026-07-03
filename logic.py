@@ -42,7 +42,7 @@ def get_info() -> Dict[str, str]:
         "color": "#6434eb",
         "head": "smart-caterpillar",
         "tail": "weight",
-        "version": "0.5.0",
+        "version": "0.6.0",
     }
 
 
@@ -101,12 +101,14 @@ def choose_move_heuristic(game_state: Dict) -> str:
         choke_penalty = _choke_penalty(full_space, escape_routes, next_safe, tail_reachable, my_length)
         cut_risk = _cutoff_risk(nxt, enemies, occupied, width, height)
         growth_risk = _growth_trap_penalty(nxt, foods, board["snakes"], you["id"], width, height)
+        future_space = _future_best_space(nxt, occupied, danger, foods, my_tail, width, height)
         score = float(
             safe_space * 18
             + full_space * 1.5
             + voronoi * 3
             + escape_routes * 26
             + next_safe * 18
+            + future_space * 1.2
             - contested * 0.6
             - enemy_pressure
             - choke_penalty
@@ -160,6 +162,7 @@ def choose_move_heuristic(game_state: Dict) -> str:
                 score += 120 if health < HUNGRY_THRESHOLD else 30
             if nearest_next <= 2 and food_dist:
                 score += _food_race_score(nxt, foods, enemy_dist, health, my_length, enemies)
+            score += _contested_food_score(nxt, foods, enemy_dist, health, my_length, enemies)
 
         score -= (_distance_to_center(nxt, center) * 2.0)
 
@@ -430,6 +433,34 @@ def _growth_trap_penalty(
     return 0.0
 
 
+def _future_best_space(
+    start: Point,
+    occupied: Set[Point],
+    danger: Set[Point],
+    foods: List[Point],
+    my_tail: Point,
+    width: int,
+    height: int,
+) -> int:
+    """Best reachable space after one more safe move from ``start``."""
+    blocked_next = set(occupied)
+    blocked_next.add(start)
+    if start in foods:
+        blocked_next.add(my_tail)
+
+    best = 0
+    for dx, dy in DIRECTIONS.values():
+        nxt = (start[0] + dx, start[1] + dy)
+        if not _in_bounds(nxt, width, height):
+            continue
+        if nxt in blocked_next or nxt in danger:
+            continue
+        space = _flood_fill(nxt, blocked_next, width, height, limit=width * height)
+        if space > best:
+            best = space
+    return best
+
+
 def _food_race_score(
     start: Point,
     foods: List[Point],
@@ -455,6 +486,35 @@ def _food_race_score(
         if value > best:
             best = value
     return best
+
+
+def _contested_food_score(
+    start: Point,
+    foods: List[Point],
+    enemy_dist: Dict[Point, int],
+    health: int,
+    my_length: int,
+    enemies: List[Dict],
+) -> float:
+    """Prefer food that denies opponents growth; avoid losing races when healthy."""
+    if not foods:
+        return 0.0
+
+    strongest_enemy = max((s["length"] for s in enemies), default=0)
+    score = 0.0
+    for food in foods:
+        my_d = _manhattan(start, food)
+        if my_d > 5:
+            continue
+        enemy_d = enemy_dist.get(food, _BIG)
+        urgency = max(0, 6 - my_d)
+        if my_d < enemy_d:
+            score += urgency * (10 if health >= HUNGRY_THRESHOLD else 16)
+        elif my_d == enemy_d and my_length > strongest_enemy:
+            score += urgency * 7
+        elif health >= HUNGRY_THRESHOLD:
+            score -= urgency * 12
+    return score
 
 
 def _flood_fill(start: Point, occupied: Set[Point], width: int, height: int, limit: int) -> int:
