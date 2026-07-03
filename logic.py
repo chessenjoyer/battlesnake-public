@@ -41,7 +41,7 @@ def get_info() -> Dict[str, str]:
         "color": "#6434eb",
         "head": "smart-caterpillar",
         "tail": "weight",
-        "version": "0.7.0",
+        "version": "0.8.0",
     }
 
 
@@ -144,6 +144,7 @@ def choose_move_heuristic(game_state: Dict) -> str:
                 score += food_delta * 6
             if nxt in foods and full_space >= my_length:
                 score += 120 if health < HUNGRY_THRESHOLD else 30
+                score -= _growth_trap_penalty(nxt, foods, board["snakes"], you["id"], width, height)
             if nearest_next <= 2 and food_dist:
                 score += _food_race_score(nxt, foods, enemy_dist, health, my_length, enemies)
             score += _contested_food_score(nxt, foods, enemy_dist, health, my_length, enemies)
@@ -360,6 +361,29 @@ def _contested_food_score(
         elif health >= HUNGRY_THRESHOLD:
             score -= urgency * 6
     return score
+
+
+def _growth_trap_penalty(
+    start: Point,
+    foods: List[Point],
+    snakes: List[Dict],
+    my_id: str,
+    width: int,
+    height: int,
+) -> float:
+    """Eating keeps our tail in place; softly avoid food inside small pockets."""
+    if start not in foods:
+        return 0.0
+
+    occupied_if_growing = _occupied_cells(snakes)
+    occupied_if_growing.discard(start)
+    space = _flood_fill(start, occupied_if_growing, width, height, limit=width * height)
+    my_length = next((snake["length"] for snake in snakes if snake["id"] == my_id), 1)
+    if space < my_length + SPACE_BUFFER:
+        return 260.0
+    if space < my_length * 2:
+        return 80.0
+    return 0.0
 
 
 def _flood_fill(start: Point, occupied: Set[Point], width: int, height: int, limit: int) -> int:
