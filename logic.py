@@ -1,8 +1,8 @@
-"""Model-backed move-selection logic for the Battlesnake.
+"""Hybrid move-selection logic for the Battlesnake.
 
-The served policy uses a linear ranking model, scores each legal move,
-and returns the highest-scoring direction. A compact heuristic remains as a
-fallback so gameplay still returns a legal move if model scoring fails.
+The served policy uses fast deterministic safety scoring first: flood-fill
+space, Voronoi control, food races, tail reachability, and head-to-head risk.
+The embedded linear model remains as a small tie-breaker.
 
 Board coordinates: ``(0, 0)`` is the bottom-left corner.
   up    -> y + 1
@@ -30,6 +30,7 @@ HEAD_TO_HEAD_PENALTY = 10_000
 # Below this health we start actively steering toward food.
 HUNGRY_THRESHOLD = 45
 STARVING_THRESHOLD = 25
+SPACE_BUFFER = 3
 
 
 def get_info() -> Dict[str, str]:
@@ -40,7 +41,7 @@ def get_info() -> Dict[str, str]:
         "color": "#6434eb",
         "head": "smart-caterpillar",
         "tail": "weight",
-        "version": "0.2.0",
+        "version": "0.3.0",
     }
 
 
@@ -66,9 +67,16 @@ def choose_move_heuristic(game_state: Dict) -> str:
     health: int = you["health"]
 
     occupied = _blocked_cells_after_tail_move(board["snakes"], you["id"])
+    solid_occupied = _occupied_cells(board["snakes"])
     danger = _head_to_head_cells(board["snakes"], you["id"], my_length)
     foods = [(f["x"], f["y"]) for f in board["food"]]
     enemies = [s for s in board["snakes"] if s["id"] != you["id"]]
+    enemy_heads = [(s["head"]["x"], s["head"]["y"]) for s in enemies]
+    enemy_dist = _bfs_dist(enemy_heads, solid_occupied, width, height) if enemy_heads else {}
+    kill_cells = _winning_head_to_head_cells(enemies, my_length)
+    food_dist = _bfs_dist(foods, occupied, width, height) if foods else {}
+    my_tail = (you["body"][-1]["x"], you["body"][-1]["y"])
+    center = ((width - 1) / 2, (height - 1) / 2)
 
     best_move = None
     best_score = float("-inf")
@@ -82,24 +90,35 @@ def choose_move_heuristic(game_state: Dict) -> str:
             continue
 
         full_space = _flood_fill(nxt, occupied, width, height, limit=width * height)
-        safe_space = min(full_space, my_length + 3)
+        safe_space = min(full_space, my_length + SPACE_BUFFER)
         escape_routes = _escape_routes(nxt, occupied, width, height)
-        score = float(safe_space * 12 + full_space + escape_routes * 18)
+        tail_reachable = my_tail in _bfs_dist([nxt], occupied, width, height)
+        voronoi, contested = _voronoi_score(nxt, enemy_dist, occupied, width, height)
+        next_safe = _next_turn_safety(nxt, occupied, danger, width, height)
+        score = float(
+            safe_space * 18
+            + full_space * 1.5
+            + voronoi * 3
+            + escape_routes * 26
+            + next_safe * 18
+            - contested * 0.6
+        )
 
         if nxt in danger:
             score -= HEAD_TO_HEAD_PENALTY
 
-        if full_space < my_length:
-            score -= 600
+        if full_space < my_length + SPACE_BUFFER:
+            score -= 850
         if escape_routes == 0:
             score -= 400
 
-        my_tail = (you["body"][-1]["x"], you["body"][-1]["y"])
-        if my_tail in _bfs_dist([nxt], occupied, width, height):
-            score += 90
+        if tail_reachable:
+            score += 130
+        else:
+            score -= 90
 
         wall_dist = min(nxt[0], width - 1 - nxt[0], nxt[1], height - 1 - nxt[1])
-        score += wall_dist * 8
+        score += wall_dist * 10
 
         nearest_enemy_head = min(
             (_manhattan(nxt, (s["head"]["x"], s["head"]["y"])) for s in enemies),
@@ -107,6 +126,8 @@ def choose_move_heuristic(game_state: Dict) -> str:
         )
         if nearest_enemy_head == 1:
             score -= 35
+        if nxt in kill_cells:
+            score += 240
 
         # Eat when it matters, but do not sprint into tiny pockets for snacks.
         if foods:
@@ -121,9 +142,13 @@ def choose_move_heuristic(game_state: Dict) -> str:
                 score += food_delta * 6
             if nxt in foods and full_space >= my_length:
                 score += 120 if health < HUNGRY_THRESHOLD else 30
+            if nearest_next <= 2 and food_dist:
+                score += _food_race_score(nxt, foods, enemy_dist, health, my_length, enemies)
+
+        score -= (_distance_to_center(nxt, center) * 2.0)
 
         try:
-            score += _model_score(game_state, move) * 0.03
+            score += _model_score(game_state, move) * 0.015
         except Exception:  # noqa: BLE001 - never let scoring break a turn
             pass
 
@@ -184,6 +209,18 @@ def _head_to_head_cells(snakes: List[Dict], my_id: str, my_length: int) -> Set[P
     return danger
 
 
+def _winning_head_to_head_cells(enemies: List[Dict], my_length: int) -> Set[Point]:
+    """Cells where we can eliminate a shorter snake in a head-to-head."""
+    cells: Set[Point] = set()
+    for snake in enemies:
+        if snake["length"] >= my_length:
+            continue
+        ehead = (snake["head"]["x"], snake["head"]["y"])
+        for dx, dy in DIRECTIONS.values():
+            cells.add((ehead[0] + dx, ehead[1] + dy))
+    return cells
+
+
 def _escape_routes(p: Point, occupied: Set[Point], width: int, height: int) -> int:
     """Count immediately available exits from a candidate cell."""
     return sum(
@@ -192,6 +229,74 @@ def _escape_routes(p: Point, occupied: Set[Point], width: int, height: int) -> i
         if _in_bounds((p[0] + dx, p[1] + dy), width, height)
         and (p[0] + dx, p[1] + dy) not in occupied
     )
+
+
+def _voronoi_score(
+    start: Point,
+    enemy_dist: Dict[Point, int],
+    occupied: Set[Point],
+    width: int,
+    height: int,
+) -> Tuple[int, int]:
+    """Return cells we reach first and cells reached at the same time."""
+    my_dist = _bfs_dist([start], occupied, width, height)
+    control = 0
+    contested = 0
+    for cell, dist in my_dist.items():
+        enemy = enemy_dist.get(cell, _BIG)
+        if dist < enemy:
+            control += 1
+        elif dist == enemy:
+            contested += 1
+    return control, contested
+
+
+def _next_turn_safety(
+    start: Point,
+    occupied: Set[Point],
+    danger: Set[Point],
+    width: int,
+    height: int,
+) -> int:
+    """How many reasonable moves remain after moving to ``start``."""
+    blocked = set(occupied)
+    blocked.add(start)
+    safe = 0
+    for dx, dy in DIRECTIONS.values():
+        nxt = (start[0] + dx, start[1] + dy)
+        if not _in_bounds(nxt, width, height):
+            continue
+        if nxt in blocked or nxt in danger:
+            continue
+        safe += 1
+    return safe
+
+
+def _food_race_score(
+    start: Point,
+    foods: List[Point],
+    enemy_dist: Dict[Point, int],
+    health: int,
+    my_length: int,
+    enemies: List[Dict],
+) -> float:
+    """Score nearby food by whether we can reach it before dangerous enemies."""
+    best = 0.0
+    nearest_enemy_len = max((s["length"] for s in enemies), default=0)
+    for food in foods:
+        my_d = _manhattan(start, food)
+        enemy_d = enemy_dist.get(food, _BIG)
+        if my_d < enemy_d:
+            value = 80.0 / max(my_d, 1)
+        elif my_d == enemy_d and my_length > nearest_enemy_len:
+            value = 35.0 / max(my_d, 1)
+        elif health < STARVING_THRESHOLD:
+            value = 8.0 / max(my_d, 1)
+        else:
+            value = -45.0 / max(my_d, 1)
+        if value > best:
+            best = value
+    return best
 
 
 def _flood_fill(start: Point, occupied: Set[Point], width: int, height: int, limit: int) -> int:
@@ -226,6 +331,10 @@ def _in_bounds(p: Point, width: int, height: int) -> bool:
 
 def _manhattan(a: Point, b: Point) -> int:
     return abs(a[0] - b[0]) + abs(a[1] - b[1])
+
+
+def _distance_to_center(p: Point, center: Tuple[float, float]) -> float:
+    return abs(p[0] - center[0]) + abs(p[1] - center[1])
 
 
 # --- Embedded model features -------------------------------------------------
