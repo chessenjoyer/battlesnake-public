@@ -28,7 +28,8 @@ DIRECTIONS: Dict[str, Point] = {
 # Penalty applied to a move that could lose a head-to-head collision.
 HEAD_TO_HEAD_PENALTY = 10_000
 # Below this health we start actively steering toward food.
-HUNGRY_THRESHOLD = 50
+HUNGRY_THRESHOLD = 45
+STARVING_THRESHOLD = 25
 
 
 def get_info() -> Dict[str, str]:
@@ -39,18 +40,17 @@ def get_info() -> Dict[str, str]:
         "color": "#6434eb",
         "head": "smart-caterpillar",
         "tail": "weight",
-        "version": "0.1.0",
+        "version": "0.2.0",
     }
 
 
 def choose_move(game_state: Dict) -> str:
-    """Return the next move using the model, with a heuristic fallback."""
-    try:
-        move = choose_move_model(game_state)
-    except Exception:  # noqa: BLE001 - a model issue must never break gameplay
-        move = None
-    if move is not None:
-        return move
+    """Return the next move.
+
+    The trained model is useful as a tie-breaker, but tournament survival comes
+    first: rank only legal, reasonably safe moves with deterministic board
+    signals, then add the model as a small preference signal.
+    """
     return choose_move_heuristic(game_state)
 
 
@@ -65,9 +65,10 @@ def choose_move_heuristic(game_state: Dict) -> str:
     my_length: int = you["length"]
     health: int = you["health"]
 
-    occupied = _occupied_cells(board["snakes"])
+    occupied = _blocked_cells_after_tail_move(board["snakes"], you["id"])
     danger = _head_to_head_cells(board["snakes"], you["id"], my_length)
     foods = [(f["x"], f["y"]) for f in board["food"]]
+    enemies = [s for s in board["snakes"] if s["id"] != you["id"]]
 
     best_move = None
     best_score = float("-inf")
@@ -80,18 +81,51 @@ def choose_move_heuristic(game_state: Dict) -> str:
         if nxt in occupied:
             continue
 
-        # Reachable open space from this cell. If we can't fit our own body in
-        # the space we'd be moving into, we're about to trap ourselves.
-        space = _flood_fill(nxt, occupied, width, height, limit=my_length + 1)
-        score = float(space)
+        full_space = _flood_fill(nxt, occupied, width, height, limit=width * height)
+        safe_space = min(full_space, my_length + 3)
+        escape_routes = _escape_routes(nxt, occupied, width, height)
+        score = float(safe_space * 12 + full_space + escape_routes * 18)
 
         if nxt in danger:
             score -= HEAD_TO_HEAD_PENALTY
 
-        # When hungry, nudge toward the closest food.
-        if foods and health < HUNGRY_THRESHOLD:
-            nearest = min(_manhattan(nxt, f) for f in foods)
-            score += (width + height - nearest) * 2
+        if full_space < my_length:
+            score -= 600
+        if escape_routes == 0:
+            score -= 400
+
+        my_tail = (you["body"][-1]["x"], you["body"][-1]["y"])
+        if my_tail in _bfs_dist([nxt], occupied, width, height):
+            score += 90
+
+        wall_dist = min(nxt[0], width - 1 - nxt[0], nxt[1], height - 1 - nxt[1])
+        score += wall_dist * 8
+
+        nearest_enemy_head = min(
+            (_manhattan(nxt, (s["head"]["x"], s["head"]["y"])) for s in enemies),
+            default=width + height,
+        )
+        if nearest_enemy_head == 1:
+            score -= 35
+
+        # Eat when it matters, but do not sprint into tiny pockets for snacks.
+        if foods:
+            nearest_now = min(_manhattan(head, f) for f in foods)
+            nearest_next = min(_manhattan(nxt, f) for f in foods)
+            food_delta = nearest_now - nearest_next
+            if health < STARVING_THRESHOLD:
+                score += food_delta * 70
+            elif health < HUNGRY_THRESHOLD:
+                score += food_delta * 35
+            else:
+                score += food_delta * 6
+            if nxt in foods and full_space >= my_length:
+                score += 120 if health < HUNGRY_THRESHOLD else 30
+
+        try:
+            score += _model_score(game_state, move) * 0.03
+        except Exception:  # noqa: BLE001 - never let scoring break a turn
+            pass
 
         if score > best_score:
             best_score = score
@@ -114,11 +148,28 @@ def _occupied_cells(snakes: List[Dict]) -> Set[Point]:
     return occupied
 
 
+def _blocked_cells_after_tail_move(snakes: List[Dict], my_id: str) -> Set[Point]:
+    """Cells that should be treated as blocked for our next move.
+
+    Our own tail normally moves away as our head advances, so following it is
+    often the only correct escape. Enemy tails remain blocked because they may
+    eat at the same time and fail to vacate.
+    """
+    blocked: Set[Point] = set()
+    for snake in snakes:
+        body = snake["body"]
+        if snake["id"] == my_id:
+            body = body[:-1]
+        for seg in body:
+            blocked.add((seg["x"], seg["y"]))
+    return blocked
+
+
 def _head_to_head_cells(snakes: List[Dict], my_id: str, my_length: int) -> Set[Point]:
     """Cells adjacent to enemy heads that are >= our length.
 
     Moving onto one of these risks a head-to-head collision we would lose or
-    tie, so they are heavily penalized (but not forbidden — sometimes it's the
+    tie, so they are heavily penalized (but not forbidden - sometimes it's the
     only move).
     """
     danger: Set[Point] = set()
@@ -131,6 +182,16 @@ def _head_to_head_cells(snakes: List[Dict], my_id: str, my_length: int) -> Set[P
         for dx, dy in DIRECTIONS.values():
             danger.add((ehead[0] + dx, ehead[1] + dy))
     return danger
+
+
+def _escape_routes(p: Point, occupied: Set[Point], width: int, height: int) -> int:
+    """Count immediately available exits from a candidate cell."""
+    return sum(
+        1
+        for dx, dy in DIRECTIONS.values()
+        if _in_bounds((p[0] + dx, p[1] + dy), width, height)
+        and (p[0] + dx, p[1] + dy) not in occupied
+    )
 
 
 def _flood_fill(start: Point, occupied: Set[Point], width: int, height: int, limit: int) -> int:
@@ -204,7 +265,7 @@ def _candidate_features(state: Dict, move: str) -> Dict[str, float]:
     dx, dy = DIRECTIONS[move]
     nxt = (head[0] + dx, head[1] + dy)
 
-    occupied = _occupied_cells(board["snakes"])
+    occupied = _blocked_cells_after_tail_move(board["snakes"], you["id"])
     danger = _head_to_head_cells(board["snakes"], you["id"], my_length)
     foods = [(f["x"], f["y"]) for f in board["food"]]
     enemies = [s for s in board["snakes"] if s["id"] != you["id"]]
@@ -213,7 +274,8 @@ def _candidate_features(state: Dict, move: str) -> Dict[str, float]:
 
     # Voronoi control: cells we reach strictly before any enemy.
     my_dist = _bfs_dist([nxt], occupied, width, height)
-    enemy_dist = _bfs_dist(enemy_heads, occupied, width, height) if enemy_heads else {}
+    enemy_blocked = _occupied_cells(board["snakes"])
+    enemy_dist = _bfs_dist(enemy_heads, enemy_blocked, width, height) if enemy_heads else {}
     voronoi = sum(1 for cell, md in my_dist.items() if md < enemy_dist.get(cell, _BIG))
 
     # Tail reachability is a useful anti-self-trap signal.
@@ -328,29 +390,32 @@ def choose_move_model(game_state: Dict) -> Optional[str]:
     if not legal:
         return None
 
+    best_move, best_score = None, float("-inf")
+    for move in legal:
+        score = _model_score(game_state, move)
+        if score > best_score:
+            best_score, best_move = score, move
+    return best_move
+
+
+def _model_score(game_state: Dict, move: str) -> float:
     names = _MODEL["feature_names"]
     mean = _MODEL["mean"]
     std = _MODEL["std"]
     coef = _MODEL["coef"]
-    intercept = _MODEL["intercept"]
-
-    best_move, best_score = None, float("-inf")
-    for move in legal:
-        feats = _candidate_features(game_state, move)
-        score = intercept
-        for i, name in enumerate(names):
-            z = (feats.get(name, 0.0) - mean[i]) / std[i] if std[i] else 0.0
-            score += coef[i] * z
-        if score > best_score:
-            best_score, best_move = score, move
-    return best_move
+    score = float(_MODEL["intercept"])
+    feats = _candidate_features(game_state, move)
+    for i, name in enumerate(names):
+        z = (feats.get(name, 0.0) - mean[i]) / std[i] if std[i] else 0.0
+        score += coef[i] * z
+    return score
 
 
 def _legal_moves(game_state: Dict) -> List[str]:
     board = game_state["board"]
     width, height = board["width"], board["height"]
     head = (game_state["you"]["head"]["x"], game_state["you"]["head"]["y"])
-    occupied = _occupied_cells(board["snakes"])
+    occupied = _blocked_cells_after_tail_move(board["snakes"], game_state["you"]["id"])
     return [
         move
         for move, (dx, dy) in DIRECTIONS.items()
