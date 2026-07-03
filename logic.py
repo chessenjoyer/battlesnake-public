@@ -41,7 +41,7 @@ def get_info() -> Dict[str, str]:
         "color": "#6434eb",
         "head": "smart-caterpillar",
         "tail": "weight",
-        "version": "0.3.0",
+        "version": "0.7.0",
     }
 
 
@@ -66,10 +66,10 @@ def choose_move_heuristic(game_state: Dict) -> str:
     my_length: int = you["length"]
     health: int = you["health"]
 
-    occupied = _blocked_cells_after_tail_move(board["snakes"], you["id"])
+    foods = [(f["x"], f["y"]) for f in board["food"]]
+    occupied = _blocked_cells_after_tail_move(board["snakes"], you["id"], foods)
     solid_occupied = _occupied_cells(board["snakes"])
     danger = _head_to_head_cells(board["snakes"], you["id"], my_length)
-    foods = [(f["x"], f["y"]) for f in board["food"]]
     enemies = [s for s in board["snakes"] if s["id"] != you["id"]]
     enemy_heads = [(s["head"]["x"], s["head"]["y"]) for s in enemies]
     enemy_dist = _bfs_dist(enemy_heads, solid_occupied, width, height) if enemy_heads else {}
@@ -128,6 +128,8 @@ def choose_move_heuristic(game_state: Dict) -> str:
             score -= 35
         if nxt in kill_cells:
             score += 240
+        if len(enemies) == 1 and my_length > enemies[0]["length"]:
+            score += _duel_pressure_bonus(nxt, enemies[0], occupied, width, height)
 
         # Eat when it matters, but do not sprint into tiny pockets for snacks.
         if foods:
@@ -144,6 +146,7 @@ def choose_move_heuristic(game_state: Dict) -> str:
                 score += 120 if health < HUNGRY_THRESHOLD else 30
             if nearest_next <= 2 and food_dist:
                 score += _food_race_score(nxt, foods, enemy_dist, health, my_length, enemies)
+            score += _contested_food_score(nxt, foods, enemy_dist, health, my_length, enemies)
 
         score -= (_distance_to_center(nxt, center) * 2.0)
 
@@ -173,21 +176,33 @@ def _occupied_cells(snakes: List[Dict]) -> Set[Point]:
     return occupied
 
 
-def _blocked_cells_after_tail_move(snakes: List[Dict], my_id: str) -> Set[Point]:
+def _blocked_cells_after_tail_move(
+    snakes: List[Dict],
+    my_id: str,
+    foods: Optional[List[Point]] = None,
+) -> Set[Point]:
     """Cells that should be treated as blocked for our next move.
 
     Our own tail normally moves away as our head advances, so following it is
-    often the only correct escape. Enemy tails remain blocked because they may
-    eat at the same time and fail to vacate.
+    often the only correct escape. Enemy tails can also be treated as open if
+    that enemy cannot eat immediately and keep its tail in place.
     """
+    food_set = set(foods or [])
     blocked: Set[Point] = set()
     for snake in snakes:
         body = snake["body"]
-        if snake["id"] == my_id:
+        if snake["id"] == my_id or not _can_eat_next_turn(snake, food_set):
             body = body[:-1]
         for seg in body:
             blocked.add((seg["x"], seg["y"]))
     return blocked
+
+
+def _can_eat_next_turn(snake: Dict, foods: Set[Point]) -> bool:
+    if not foods:
+        return False
+    head = (snake["head"]["x"], snake["head"]["y"])
+    return any((head[0] + dx, head[1] + dy) in foods for dx, dy in DIRECTIONS.values())
 
 
 def _head_to_head_cells(snakes: List[Dict], my_id: str, my_length: int) -> Set[Point]:
@@ -272,6 +287,25 @@ def _next_turn_safety(
     return safe
 
 
+def _duel_pressure_bonus(
+    start: Point,
+    enemy: Dict,
+    occupied: Set[Point],
+    width: int,
+    height: int,
+) -> float:
+    """In a favorable duel, prefer moves that reduce enemy options."""
+    ehead = (enemy["head"]["x"], enemy["head"]["y"])
+    dist = _manhattan(start, ehead)
+    enemy_exits = _escape_routes(ehead, occupied, width, height)
+    bonus = max(0, 6 - dist) * 10
+    if enemy_exits <= 1:
+        bonus += 70
+    elif enemy_exits == 2:
+        bonus += 25
+    return float(bonus)
+
+
 def _food_race_score(
     start: Point,
     foods: List[Point],
@@ -297,6 +331,35 @@ def _food_race_score(
         if value > best:
             best = value
     return best
+
+
+def _contested_food_score(
+    start: Point,
+    foods: List[Point],
+    enemy_dist: Dict[Point, int],
+    health: int,
+    my_length: int,
+    enemies: List[Dict],
+) -> float:
+    """Small nudge for food races without overriding survival scoring."""
+    if not foods:
+        return 0.0
+
+    strongest_enemy = max((s["length"] for s in enemies), default=0)
+    score = 0.0
+    for food in foods:
+        my_d = _manhattan(start, food)
+        if my_d > 4:
+            continue
+        enemy_d = enemy_dist.get(food, _BIG)
+        urgency = 5 - my_d
+        if my_d < enemy_d:
+            score += urgency * (7 if health >= HUNGRY_THRESHOLD else 11)
+        elif my_d == enemy_d and my_length > strongest_enemy:
+            score += urgency * 5
+        elif health >= HUNGRY_THRESHOLD:
+            score -= urgency * 6
+    return score
 
 
 def _flood_fill(start: Point, occupied: Set[Point], width: int, height: int, limit: int) -> int:
@@ -374,9 +437,9 @@ def _candidate_features(state: Dict, move: str) -> Dict[str, float]:
     dx, dy = DIRECTIONS[move]
     nxt = (head[0] + dx, head[1] + dy)
 
-    occupied = _blocked_cells_after_tail_move(board["snakes"], you["id"])
-    danger = _head_to_head_cells(board["snakes"], you["id"], my_length)
     foods = [(f["x"], f["y"]) for f in board["food"]]
+    occupied = _blocked_cells_after_tail_move(board["snakes"], you["id"], foods)
+    danger = _head_to_head_cells(board["snakes"], you["id"], my_length)
     enemies = [s for s in board["snakes"] if s["id"] != you["id"]]
     enemy_heads = [(s["head"]["x"], s["head"]["y"]) for s in enemies]
     bigger_heads = [(s["head"]["x"], s["head"]["y"]) for s in enemies if s["length"] >= my_length]
@@ -524,7 +587,8 @@ def _legal_moves(game_state: Dict) -> List[str]:
     board = game_state["board"]
     width, height = board["width"], board["height"]
     head = (game_state["you"]["head"]["x"], game_state["you"]["head"]["y"])
-    occupied = _blocked_cells_after_tail_move(board["snakes"], game_state["you"]["id"])
+    foods = [(f["x"], f["y"]) for f in board["food"]]
+    occupied = _blocked_cells_after_tail_move(board["snakes"], game_state["you"]["id"], foods)
     return [
         move
         for move, (dx, dy) in DIRECTIONS.items()
